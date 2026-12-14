@@ -323,13 +323,19 @@ fn start_up() -> u32 { unsafe {
     }
     // item 3: Yandex Music's audio through the game's wave players (inject.rs; the link lowers Yandex Music's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
-    // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
-    // The slot swap follows in the loop at the end (icon::keep).
-    retry("icon", 24, 5, || match icon::vi_icon_install(std::ptr::null()) {
-        0 => Ok(()),
-        rc @ (1 | 2 | 8) => Err(format!("install returned {rc}")),
-        rc => { log(&format!("icon install failed: {rc} (not retried)")); Ok(()) }
-    });
+    // Keep the streamed game icon by default. Some Vodka sessions return a valid
+    // custom texture handle but render its tile blank.
+    let custom_icon = link::toml_bool(&config, "custom_icon")
+        .unwrap_or_else(|| link::toml_bool(&config, "album_art").unwrap_or(false));
+    if custom_icon {
+        retry("icon", 24, 5, || match icon::vi_icon_install(std::ptr::null()) {
+            0 => Ok(()),
+            rc @ (1 | 2 | 8) => Err(format!("install returned {rc}")),
+            rc => { log(&format!("icon install failed: {rc} (not retried)")); Ok(()) }
+        });
+    } else {
+        log("icon: using the game's streamed station icon");
+    }
     // step 4: song title + artist on the wheel
     let (tbuf, abuf, sgen) = match songs::install(base) {
         Ok(x) => x,
@@ -347,7 +353,7 @@ fn start_up() -> u32 { unsafe {
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {
-        icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
+        if custom_icon { icon::keep(base); }
         #[cfg(feature = "dev")] textlog::drain(false);
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
