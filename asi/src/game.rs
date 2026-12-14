@@ -34,6 +34,7 @@ pub fn station_count(r: usize) -> u32 { unsafe { rd(r + O_COUNT) } }
 pub fn wheel_count(r: usize) -> u32 { unsafe { rd(r + O_WHEEL) } }
 pub fn current_station(r: usize) -> usize { unsafe { rq(r + O_CUR) } }
 pub fn radio_on(r: usize) -> bool { unsafe { rb(r + O_ON) == 1 } }
+pub fn in_vehicle(r: usize) -> bool { unsafe { rq(r + O_PLAYER_VEH) != 0 } }
 
 /// Pause flags for build 1.0.2.1, also used by Vodka's mouse-look pause check.
 pub fn paused(image: usize) -> bool {

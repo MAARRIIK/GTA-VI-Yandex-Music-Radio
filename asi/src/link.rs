@@ -1,7 +1,7 @@
 //! Control Yandex Music through its Windows media session while the game's radio
-//! is tuned to our station and gameplay is active. The capture worker owns the
-//! audio stream only during those intervals. The link restores desktop volume
-//! after it has sent the pause command.
+//! plays our station and gameplay is active, including an audible car the player
+//! just left. Once the game's receiver goes quiet, the link pauses the player
+//! and restores desktop volume.
 use crate::game::*;
 use crate::pad::Action;
 use crate::{log, songs};
@@ -76,6 +76,7 @@ fn status_name(s: Status) -> &'static str {
 
 struct Link {
     vol: crate::inject::PlayerVolume,
+    car: CarRadio,
     last_stats: Instant,
     last_want: bool,
     last_playing: bool,
@@ -100,7 +101,8 @@ fn run() {
     let toml = std::fs::read_to_string(crate::our_dir().join("yandex_radio.toml")).unwrap_or_default();
     crate::inject::load_station_level();
     let loud = crate::loud::Loud::new(false, -14.0);
-    let mut l = Link { vol: crate::inject::PlayerVolume::new(), last_stats: Instant::now(), last_want: false,
+    let mut l = Link { vol: crate::inject::PlayerVolume::new(), car: CarRadio::default(),
+                       last_stats: Instant::now(), last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
                        last_early: 0,
@@ -126,7 +128,7 @@ fn run() {
             if STOP.load(Ordering::SeqCst) { break; }
             std::thread::sleep(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
-            if want_now() != l.last_want || l.art.due() || crate::pad::pending() { break; }
+            if l.radio_state().0 != l.last_want || l.art.due() || crate::pad::pending() { break; }
         }
     }
     crate::beat::set_requested(false);
@@ -151,19 +153,94 @@ fn station_wants_audio(clone: usize, current: usize, on: bool, paused: bool) -> 
     clone != 0 && current == clone && on && !paused
 }
 
-fn radio_state() -> (bool, bool, bool) {
-    let image = crate::image_base();
-    if image == 0 { return (false, false, false); }
-    let paused = crate::game::paused(image);
-    let r = radio_object(image);
-    let on = r != 0 && radio_on(r);
-    let current = if on && !paused { unsafe { player_station(image, r) } } else { 0 };
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    (station_wants_audio(clone, current, on, paused), on, paused)
+#[derive(Default)]
+struct RadioSample {
+    selected: bool,
+    other: bool,
+    on: bool,
+    paused: bool,
+    in_car: bool,
 }
 
-fn want_now() -> bool { radio_state().0 }
+const AUDIBLE_GAP: Duration = Duration::from_millis(600);
+const CAR_MEMORY: Duration = Duration::from_secs(5);
+
+/// After leaving a car, the driver's radio fields no longer describe its
+/// receiver. Follow the station's mixer callbacks, but only after the player
+/// actually listened to it in a vehicle.
+#[derive(Default)]
+struct CarRadio {
+    radio_object: usize,
+    last_audio: Option<Instant>,
+    last_hits: u64,
+    was_in_car: bool,
+}
+
+impl CarRadio {
+    fn wants_audio(&mut self, radio: RadioSample, hits: u64, now: Instant) -> bool {
+        let fresh_audio = hits != self.last_hits;
+        self.last_hits = hits;
+        if radio.paused {
+            // While the game is frozen the audio callbacks go quiet. Preserve the
+            // car association so it can resume as soon as the mixer wakes up.
+            if self.last_audio.is_some() { self.last_audio = Some(now); }
+            return false;
+        }
+
+        let just_left = self.was_in_car && !radio.in_car;
+        self.was_in_car = radio.in_car;
+        if radio.selected {
+            self.last_audio = radio.in_car.then_some(now);
+            return true;
+        }
+        if radio.in_car {
+            // Off and retune stop immediately inside the car. An emitter can
+            // briefly have no station while stepping out; keep only the claim.
+            if !radio.on || radio.other
+                || self.last_audio.is_some_and(|at| now.duration_since(at) >= AUDIBLE_GAP)
+            {
+                self.last_audio = None;
+            }
+            return false;
+        }
+        if radio.other && !just_left {
+            self.last_audio = None;
+            return false;
+        }
+        let Some(last_audio) = self.last_audio else { return false; };
+        if now.duration_since(last_audio) >= CAR_MEMORY {
+            self.last_audio = None;
+            return false;
+        }
+        if fresh_audio { self.last_audio = Some(now); }
+        fresh_audio || now.duration_since(last_audio) < AUDIBLE_GAP
+    }
+}
+
 impl Link {
+    fn radio_state(&mut self) -> (bool, bool, bool) {
+        let image = crate::image_base();
+        let r = if image == 0 { 0 } else { radio_object(image) };
+        if r != self.car.radio_object {
+            self.car = CarRadio { radio_object: r, ..CarRadio::default() };
+        }
+        if r == 0 { return (false, false, false); }
+        let paused = crate::game::paused(image);
+        let on = radio_on(r);
+        let current = if on && !paused { unsafe { player_station(image, r) } } else { 0 };
+        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+        let sample = RadioSample {
+            selected: station_wants_audio(clone, current, on, paused),
+            other: on && current != 0 && current != clone,
+            on,
+            paused,
+            in_car: in_vehicle(r),
+        };
+        let hits = crate::inject::HITS.load(Ordering::Relaxed);
+        let want = self.car.wants_audio(sample, hits, Instant::now());
+        (want, on, paused)
+    }
+
     /// Publish metadata before artwork or accessibility lookups can stall this tick; enrich artists later.
     fn publish_song(&mut self, title: &str, artist: &str) {
         let song = (title.to_owned(), artist.to_owned());
@@ -194,7 +271,7 @@ impl Link {
     }
 
     fn tick(&mut self) -> windows::core::Result<()> {
-        let (want, on, paused) = radio_state();
+        let (want, on, paused) = self.radio_state();
         let installed = crate::inject::installed();
         crate::beat::set_requested(want && installed);
         let mut skips = crate::pad::take();
@@ -282,7 +359,7 @@ impl Link {
             let what = if k == Action::Next { "next song" } else { "previous song" };
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log("pad: skip ignored (the game is not playing the Yandex Music station)"); continue; }
+            if !self.radio_state().0 { log("pad: skip ignored (the game is not playing the Yandex Music station)"); continue; }
             sent = true;
             let op = if k == Action::Next { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() };
             // waited for 1 s at most (a Yandex Music that never answers must not hold up the volume, the station or an
@@ -517,6 +594,51 @@ mod tests {
         assert!(!station_wants_audio(our_station, our_station, true, true));
         assert!(!station_wants_audio(0, 0, true, false));
         assert!(station_wants_audio(our_station, our_station, true, false));
+    }
+
+    #[test]
+    fn a_car_left_playing_keeps_its_radio_until_the_mixer_goes_quiet() {
+        let t = Instant::now();
+        let mut car = CarRadio::default();
+        let driver = || RadioSample { selected: true, on: true, in_car: true, ..RadioSample::default() };
+        assert!(car.wants_audio(driver(), 1, t));
+        // On exit the game's radio flag can change before its emitter goes away.
+        assert!(car.wants_audio(RadioSample { on: true, other: true, ..RadioSample::default() },
+            2, t + Duration::from_millis(100)));
+        assert!(car.wants_audio(RadioSample::default(), 3, t + Duration::from_millis(400)));
+        assert!(!car.wants_audio(RadioSample::default(), 3, t + Duration::from_millis(1200)));
+        // It can be heard again while the old receiver is still known.
+        assert!(car.wants_audio(RadioSample::default(), 4, t + Duration::from_secs(2)));
+        // After the receiver has gone quiet for a while, new mixer hits have no ownership.
+        assert!(!car.wants_audio(RadioSample::default(), 5, t + Duration::from_secs(8)));
+        assert!(!car.wants_audio(RadioSample::default(), 6, t + Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn switching_or_turning_off_the_car_radio_forgets_the_receiver() {
+        let t = Instant::now();
+        let driver = || RadioSample { selected: true, on: true, in_car: true, ..RadioSample::default() };
+        let mut car = CarRadio::default();
+        assert!(car.wants_audio(driver(), 1, t));
+        assert!(!car.wants_audio(RadioSample { other: true, on: true, in_car: true, ..RadioSample::default() },
+            2, t + Duration::from_millis(50)));
+        assert!(!car.wants_audio(RadioSample::default(), 3, t + Duration::from_millis(100)));
+        assert!(car.wants_audio(driver(), 4, t + Duration::from_millis(150)));
+        assert!(!car.wants_audio(RadioSample { in_car: true, ..RadioSample::default() },
+            5, t + Duration::from_millis(200)));
+        assert!(!car.wants_audio(RadioSample::default(), 6, t + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn pausing_stops_capture_without_forgetting_the_audible_car() {
+        let t = Instant::now();
+        let mut car = CarRadio::default();
+        assert!(car.wants_audio(RadioSample { selected: true, on: true, in_car: true, ..RadioSample::default() }, 1, t));
+        assert!(car.wants_audio(RadioSample::default(), 2, t + Duration::from_millis(100)));
+        let menu = || RadioSample { paused: true, ..RadioSample::default() };
+        assert!(!car.wants_audio(menu(), 2, t + Duration::from_millis(200)));
+        assert!(!car.wants_audio(menu(), 2, t + Duration::from_secs(12)));
+        assert!(car.wants_audio(RadioSample::default(), 3, t + Duration::from_millis(12_100)));
     }
 
     #[test]
