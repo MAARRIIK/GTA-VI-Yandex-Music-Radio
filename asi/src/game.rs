@@ -34,6 +34,23 @@ pub fn station_count(r: usize) -> u32 { unsafe { rd(r + O_COUNT) } }
 pub fn wheel_count(r: usize) -> u32 { unsafe { rd(r + O_WHEEL) } }
 pub fn current_station(r: usize) -> usize { unsafe { rq(r + O_CUR) } }
 pub fn radio_on(r: usize) -> bool { unsafe { rb(r + O_ON) == 1 } }
+
+/// Pause flags for build 1.0.2.1, also used by Vodka's mouse-look pause check.
+pub fn paused(image: usize) -> bool {
+    const FRONTEND_ACTIVE: usize = 0x0984_8c01;
+    const USER_PAUSE: usize = 0x0abb_e2e0;
+    const MENU_PAUSE: usize = 0x0abb_e2e1;
+    const SYSTEM_PAUSE: usize = 0x0744_6278;
+    const EXTRA_PAUSE: usize = 0x0745_3ed0;
+
+    unsafe {
+        rb(image + FRONTEND_ACTIVE) != 0
+            || rb(image + USER_PAUSE) != 0
+            || rb(image + MENU_PAUSE) != 0
+            || rb(image + SYSTEM_PAUSE) != 0
+            || rd(image + EXTRA_PAUSE) != 0
+    }
+}
 /// The player's vehicle radio emitter, driver or passenger (0 = not in a vehicle): 0x643e10, the lookup the game's own
 /// current-station code uses (0x643d90 -> 0x643db0), with the "player drives" bit given. The game passes R+0xFFF
 /// there, so its answer (R+0xF60, written at image+0xad8828) is 0 for a passenger.

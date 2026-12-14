@@ -81,6 +81,8 @@ static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
 static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// A local file's loudness gain as applied now (dB, f32 bits), ramping to loud::target_db().
 static NORM_DB: AtomicU32 = AtomicU32::new(0);
+static STATION_LEVEL: AtomicU32 = AtomicU32::new(100);
+static MIXED_LEVEL: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 /// Headroom of the carrier song last written over (f32 bits, NaN = none yet), for the log.
 static CARRIER_DB: AtomicU32 = AtomicU32::new(0x7fc0_0000);
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
@@ -105,7 +107,6 @@ static SILENT: [f32; FRAMES * 3] = [0.0; FRAMES * 3];
 static CLOCK: AtomicU32 = AtomicU32::new(u32::MAX); // tick being built / built
 static READY: AtomicU32 = AtomicU32::new(u32::MAX); // tick whose block is complete
 
-pub static CALLS: AtomicU64 = AtomicU64::new(0);
 pub static HITS: AtomicU64 = AtomicU64::new(0);
 pub static BLOCKS: AtomicU64 = AtomicU64::new(0);
 pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
@@ -277,6 +278,32 @@ pub fn delay_s() -> f64 {
     f(&QAVG) as f64 / SR + OUT_LATENCY
 }
 
+fn station_level_path() -> std::path::PathBuf {
+    crate::our_dir().join("yandex_radio_level.txt")
+}
+
+pub fn load_station_level() {
+    let level = std::fs::read_to_string(station_level_path())
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|&level| level <= 100)
+        .unwrap_or(100);
+    STATION_LEVEL.store(level, Ordering::Relaxed);
+}
+
+pub fn adjust_station_level(step: i32) {
+    let current = STATION_LEVEL.load(Ordering::Relaxed);
+    let level = (current as i32 + step).clamp(0, 100) as u32;
+    if current == level { return; }
+    STATION_LEVEL.store(level, Ordering::Relaxed);
+    log(&format!("inject: Yandex Music station volume {level}%"));
+    let path = station_level_path();
+    let temp = path.with_extension("tmp");
+    if let Err(e) = std::fs::write(&temp, format!("{level}\n")).and_then(|_| std::fs::rename(&temp, &path)) {
+        log(&format!("inject: could not save station volume: {e}"));
+    }
+}
+
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
@@ -319,6 +346,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         }
     }
     let want = crate::loud::target_db();
+    let level = STATION_LEVEL.load(Ordering::Relaxed) as f32 / 100.0;
     if ok {
         // a local file's loudness gain (loud.rs): ramped, across the block sample by sample
         let cur = f(&NORM_DB);
@@ -326,8 +354,8 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
         NORM_DB.store(next.to_bits(), Ordering::Relaxed);
         let g = f(&GAIN);
-        let g0 = g * 10f32.powf(cur / 20.0);
-        let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+        let g0 = g * 10f32.powf(cur / 20.0) * f(&MIXED_LEVEL);
+        let dg = (g * 10f32.powf(next / 20.0) * level - g0) / FRAMES as f32;
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
@@ -340,6 +368,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         blk.fill(0.0);
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
+    MIXED_LEVEL.store(level.to_bits(), Ordering::Relaxed);
     R.store(r, Ordering::Relaxed);
     let q = w.wrapping_sub(r).min(NFR as u32);
     QUEUED.store(q, Ordering::Relaxed);
@@ -391,9 +420,11 @@ unsafe fn replace(wp: usize) {
     let ch = (core::ptr::read_unaligned((wp + WP_CHANNELS) as *const u16) as usize).min(8);
     // diagnostics (OVERLAP_TICKS): this wave player in this tick, and the game's own peak in its first channel
     let mut pk = 0f32;
-    if let Some(slot) = (0..ch).map(|i| core::ptr::read_unaligned((wp + WP_SLOTS + 2 * i) as *const u16)).find(|&s| s != 0xffff) {
-        let src = (ob + slot as usize * 0x400) as *const f32;
-        for k in 0..FRAMES { pk = pk.max((*src.add(k)).abs()); }
+    if cfg!(feature = "dev") {
+        if let Some(slot) = (0..ch).map(|i| core::ptr::read_unaligned((wp + WP_SLOTS + 2 * i) as *const u16)).find(|&s| s != 0xffff) {
+            let src = (ob + slot as usize * 0x400) as *const f32;
+            for k in 0..FRAMES { pk = pk.max((*src.add(k)).abs()); }
+        }
     }
     // not a wave player that gave up waiting (lost): its builder may not have closed the tick before yet; nor one whose
     // tick a newer tick's builder already closed (counted, see OUT_OF_ORDER)
@@ -425,7 +456,6 @@ unsafe extern "system" fn generate_hook(wp: usize) -> usize {
     INFLIGHT.fetch_add(1, Ordering::SeqCst);
     let orig: unsafe extern "system" fn(usize) -> usize = std::mem::transmute(IMAGE.load(Ordering::Relaxed) + FN_GENERATE);
     let r = orig(wp);
-    CALLS.fetch_add(1, Ordering::Relaxed);
     if r & 0xff != 0 {
         replace(wp);
         #[cfg(feature = "dev")] crate::rec::on_block(IMAGE.load(Ordering::Relaxed), wp);
@@ -483,7 +513,7 @@ pub unsafe fn teardown() {
     let t0 = Instant::now();
     while INFLIGHT.load(Ordering::SeqCst) != 0 && t0.elapsed() < Duration::from_millis(500) { std::thread::sleep(Duration::from_millis(1)); }
     std::thread::sleep(Duration::from_millis(20)); // a call that read the slot just before the write
-    log(&format!("inject: hook removed (calls {}, hits {}, blocks {}, underruns {}, skips {})", CALLS.load(Ordering::Relaxed),
+    log(&format!("inject: hook removed (station hits {}, blocks {}, underruns {}, skips {})",
         HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed), SKIPS.load(Ordering::Relaxed)));
 }
 
@@ -498,8 +528,8 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
-        CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
+    format!("station hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
+        HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
         QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
         OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
@@ -578,18 +608,15 @@ impl PlayerVolume {
         s
     }
 
-    /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
-    /// Yandex Music keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
-    /// `playing` = Yandex Music was playing at the last look (decides how long the volume ramp is waited out).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
+    /// Lower desktop output only while our station has an active capture stream.
+    /// `playing` is the last player status and determines the volume ramp.
+    pub fn tick(&mut self, on: bool, playing: bool) {
         if on {
             self.restore_due = None;
             // (re)lower every 2 s at most: Yandex Music makes its session when it starts playing, and a user may raise it
             if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
             self.last_check = Some(Instant::now());
             unsafe { self.lower(playing); }
-        } else if grace && self.saved.is_some() {
-            self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
         } else {
             if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
             if self.saved.is_some() {

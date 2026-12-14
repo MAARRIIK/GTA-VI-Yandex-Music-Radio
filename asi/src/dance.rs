@@ -44,6 +44,7 @@ static PAGE: AtomicUsize = AtomicUsize::new(0);
 pub static MUSIC: AtomicBool = AtomicBool::new(true);
 static NO_MUSIC: AtomicUsize = AtomicUsize::new(0); // fakes withheld because Spotify was not playing (vi_dance_stats)
 static INSTALLED: AtomicUsize = AtomicUsize::new(0); // bitmask of patched sites
+pub fn enabled() -> bool { INSTALLED.load(Ordering::Relaxed) != 0 }
 static FIRST: AtomicBool = AtomicBool::new(false);
 // diagnostics (vi_dance_stats): calls per site, and while our station is current: what the ped's station lookup gave
 static CALLS: AtomicUsize = AtomicUsize::new(0);

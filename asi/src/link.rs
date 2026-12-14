@@ -1,25 +1,12 @@
-//! Step 5: the Yandex Music link in-process (replaces tools/radio_link.py). One thread of ours polls every 0.5 s:
-//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000); after that, for as
-//!   long as the game goes on playing it (the car left running, a cutscene; see OWN_AT_MS); and with
-//!   `world_radios = true` in yandex_radio.toml (off by default: it is the player's own Yandex Music), whenever the game is
-//!   running wave players of our station at all (a radio in the world tuned to it; see game_plays_us);
-//! - Yandex Music desktop through the Windows media session API (GlobalSystemMediaTransportControls, the same API
-//!   tools/spotify_ctl.py uses; no Yandex Music keys): plays while our station is on, pauses when the player leaves it
-//!   (only if it was playing for us), and puts each new title/artists into the wheel's song text (songs::set_song);
-//!   its play state also gates the in-car dancing (dance::MUSIC);
-//! - item 3 (inject.rs): while our station plays and the wave player hook is in, Yandex Music's own output is lowered to
-//!   -80 dB and its captured audio goes through the game. Leaving the station, Yandex Music keeps playing (lowered) for
-//!   GRACE, so a short gap (the game briefly not playing it, scrolling away and back on the wheel) is bridged and
-//!   coming back is instant; then it is paused and its volume put back. The game state is checked every 50 ms.
-//! - Yandex Music already playing on the PC when the game world loads: paused once (`pause_on_start`, the default), so it
-//!   only plays through the station. With `pause_on_start = false` in vi_radio.toml it is left alone, and a Yandex Music
-//!   that was playing before the station took it is handed back playing (after HANDBACK_GRACE) when the player leaves.
-//! Unload: tools/inject.py calls vi_link_stop first, which waits until the thread has fully exited; DLL code must not
-//! be running on any thread when FreeLibrary unmaps it.
+//! Control Yandex Music through its Windows media session while the game's radio
+//! is tuned to our station and gameplay is active. The capture worker owns the
+//! audio stream only during those intervals. The link restores desktop volume
+//! after it has sent the pause command.
 use crate::game::*;
+use crate::pad::Action;
 use crate::{log, songs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -30,11 +17,6 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-/// After the player leaves our station Yandex Music plays on (lowered, inaudible) this long before it is paused. Short: the
-/// song moves on unheard meanwhile (30 s skipped half a minute of a song each time the wheel passed the station).
-const GRACE: Duration = Duration::from_secs(5);
-/// Same, for a Yandex Music handed back playing (pause_on_start = false): shorter, or leaving the car would be GRACE of silence.
-const HANDBACK_GRACE: Duration = Duration::from_secs(2);
 /// pause_on_start: only a Yandex Music seen playing this soon after the link starts (the world just loaded) is paused.
 const START_CHECK: Duration = Duration::from_secs(15);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -63,11 +45,10 @@ pub unsafe extern "system" fn vi_link_stop(_: *const u64) -> u32 {
     std::thread::sleep(Duration::from_millis(100)); // its last instructions after clearing RUNNING
     if !crate::files::stop() { return 1; }
     if !crate::pad::stop() { return 1; }
-    if !crate::beat::stop() { return 1; }
     STOP.store(true, Ordering::SeqCst);
     // the link thread stops pad + files again on its way out (it may have started them); one that timed out there is
     // handed back and still runs: then no unload. Checked after the link thread is gone, here and on a retry
-    let children = || if crate::pad::stop() && crate::files::stop() { 0 } else { 1 };
+    let children = || if crate::beat::stop() && crate::pad::stop() && crate::files::stop() { 0 } else { 1 };
     let h = match THREAD.lock() { Ok(mut t) => t.take(), Err(_) => return 1 };
     let Some(h) = h else { return children() };
     use std::os::windows::io::AsRawHandle;
@@ -96,7 +77,6 @@ fn status_name(s: Status) -> &'static str {
 struct Link {
     vol: crate::inject::PlayerVolume,
     last_stats: Instant,
-    left_at: Option<Instant>, // the player left our station while Yandex Music played for it
     last_want: bool,
     last_playing: bool,
     mgr: Option<Manager>,
@@ -108,24 +88,24 @@ struct Link {
     last_early: u32,
     last_carrier: u32,
     last_sid: u32,
-    pause_on_start: bool,           // vi_radio.toml, default true
+    pause_on_start: bool,           // yandex_radio.toml, default true
     start_check: Option<Instant>,   // pause_on_start: the one look at Yandex Music at game start is still due (until then)
-    was_playing: bool,              // Yandex Music was already playing when our station took it
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
-    art: crate::art::Art,           // the album cover as the wheel icon (vi_radio.toml album_art, default off)
+    art: crate::art::Art,           // the album cover as the wheel icon (yandex_radio.toml album_art, default off)
 }
 
 fn run() {
     // Core Audio (inject.rs, Yandex Music's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-    let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let toml = std::fs::read_to_string(crate::our_dir().join("yandex_radio.toml")).unwrap_or_default();
+    crate::inject::load_station_level();
     let loud = crate::loud::Loud::new(false, -14.0);
-    let mut l = Link { vol: crate::inject::PlayerVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
+    let mut l = Link { vol: crate::inject::PlayerVolume::new(), last_stats: Instant::now(), last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
                        last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, loud,
+                       loud,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)) };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -133,20 +113,15 @@ fn run() {
     crate::pad::start(
         toml_bool(&toml, "controller_skip").unwrap_or(true),
         toml_bool(&toml, "keyboard_skip").unwrap_or(true),
+        toml_bool(&toml, "keyboard_volume").unwrap_or(true),
     );
-    let world = toml_bool(&toml, "world_radios").unwrap_or(false);
-    WORLD_RADIOS.store(world, Ordering::Relaxed);
-    log(if world { "link: world_radios = true: radios in the world tuned to the station play Yandex Music too" }
-        else { "link: only the player's own radio plays Yandex Music, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
             l.mgr = None; // ask for the manager again
         }
-        // issue #11's diagnostics: after the tick, so a slow look into Yandex Music never holds up its controls
-        // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
-        // station, when a new song's artists are due to be asked for again, or when its cover is due to be read
+        // Check for a station or pause change between slower media-session polls.
         for _ in 0..5 {
             if STOP.load(Ordering::SeqCst) { break; }
             std::thread::sleep(Duration::from_millis(50));
@@ -154,8 +129,9 @@ fn run() {
             if want_now() != l.last_want || l.art.due() || crate::pad::pending() { break; }
         }
     }
-    // unload: Yandex Music playing for us (lowered) would come back at full volume; pause it first (not one to hand back)
-    if l.ours_playing && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {
+    crate::beat::set_requested(false);
+    // Pause the station before restoring the desktop volume on unload.
+    if l.ours_playing {
         if let Err(e) = l.pause_player() { log(&format!("link: pause on exit failed: {e}")); }
     }
     #[cfg(feature = "dev")] crate::rec::shutdown();
@@ -171,85 +147,22 @@ fn run() {
     unsafe { windows::Win32::System::Com::CoUninitialize(); }
 }
 
-/// The game ran wave players of our station this long ago at most: some receiver is playing it.
-const GAME_PLAYS_WINDOW_MS: u64 = 600;
-static HITS_SEEN: AtomicU64 = AtomicU64::new(0);
-static HITS_AT_MS: AtomicU64 = AtomicU64::new(0); // 0 = never
-static GAME_PLAYS: AtomicBool = AtomicBool::new(false);
-/// vi_radio.toml `world_radios` (default false): the game playing our station anywhere counts too, not only the
-/// player's own radio. Off, a radio elsewhere (a shop, another car) plays silence: Yandex Music does not run on unheard for
-/// it (a mission's 21 s of such plays, each 38 s or more after the player's car had stopped playing the station, moved a
-/// song on by 36 s, 2026-12-12).
-static WORLD_RADIOS: AtomicBool = AtomicBool::new(false);
-/// uptime_ms when the game's playing of our station last counted as the player's own radio (0 = never): set while the
-/// player's radio plays it, then kept up for as long as the game goes on playing it with no break over OWN_GAP_MS (the
-/// car the player got out of, still running; a cutscene). Out of the car the radio flag is 0 and, in the first tick, the
-/// station is no longer current while the flag is still 1 (log 95789, 96544, 96963), so the player's radio alone can't
-/// tell. Once the game has stopped for longer, a radio it plays later is not the player's. Written by tick() only.
-static OWN_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// The longest break in the game's playing that still continues the player's own radio: GRACE (past it, Yandex Music has
-/// been paused anyway).
-const OWN_GAP_MS: u64 = GRACE.as_millis() as u64;
-
-/// uptime_ms of the last tick(): the time since then was not looked at.
-static TICK_AT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// The own-radio time (OWN_AT_MS) after this check: now while the player's radio plays our station, or while the game
-/// plays it and the own radio has not run out. Not while the player's radio is on another station (`other`): the wheel
-/// passing ours plays it too, and must not keep the own radio going; a moment of it (a car exit's first tick) can't end
-/// it either, only OWN_GAP_MS of it. Pure: tick() stores it, want_now() only uses it.
-fn own_credit(by_radio: bool, other: bool, plays: bool, at_ms: u64, prev_ms: u64, now_ms: u64) -> u64 {
-    if by_radio || (plays && !other && own_alive(at_ms, prev_ms, now_ms)) { now_ms } else { at_ms }
-}
-/// Within OWN_GAP_MS, or kept up at the last tick (prev_ms): a tick held up by Yandex Music (its accessibility tree, the
-/// media session) is no break in the game's playing.
-fn own_alive(at_ms: u64, prev_ms: u64, now_ms: u64) -> bool {
-    at_ms != 0 && (at_ms == prev_ms || now_ms.saturating_sub(at_ms) <= OWN_GAP_MS)
-}
-/// The game playing our station counts: it is the player's own radio, or world_radios lets any radio count.
-fn game_counts(plays: bool, own: bool, world: bool) -> bool { plays && (own || world) }
-
-fn uptime_ms() -> u64 {
-    static T0: OnceLock<Instant> = OnceLock::new();
-    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+fn station_wants_audio(clone: usize, current: usize, on: bool, paused: bool) -> bool {
+    clone != 0 && current == clone && on && !paused
 }
 
-/// The game is running wave players of our station (inject.rs counts one hit for each, every mixer tick), so some
-/// receiver is playing it: the player's car radio, the headphones or a world radio, wherever the player is. The game
-/// creates the station's streams only for a receiver that is tuned to it, powered and within hearing, and the count
-/// stood still while nothing played it (vi_radio.log of a session that tuned away: the same hits 45 s apart). The
-/// radio object's current station (+0xF60) is only the player's own radio: a world radio never sets it. Called from the
-/// link thread only.
-fn game_plays_us() -> bool {
-    let hits = crate::inject::HITS.load(Ordering::Relaxed);
-    let now = uptime_ms();
-    if HITS_SEEN.swap(hits, Ordering::Relaxed) != hits { HITS_AT_MS.store(now, Ordering::Relaxed); }
-    let at = HITS_AT_MS.load(Ordering::Relaxed);
-    let plays = at != 0 && now - at < GAME_PLAYS_WINDOW_MS;
-    if GAME_PLAYS.swap(plays, Ordering::Relaxed) != plays {
-        log(&format!("link: the game {} our station (wave player hits {hits})", if plays { "plays" } else { "stopped playing" }));
-    }
-    plays
-}
-
-/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
-/// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
-/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
-fn want_now() -> bool {
+fn radio_state() -> (bool, bool, bool) {
     let image = crate::image_base();
-    if image == 0 { return false; }
+    if image == 0 { return (false, false, false); }
+    let paused = crate::game::paused(image);
     let r = radio_object(image);
+    let on = r != 0 && radio_on(r);
+    let current = if on && !paused { unsafe { player_station(image, r) } } else { 0 };
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    if r == 0 || clone == 0 { return false; }
-    let plays = game_plays_us(); // always evaluated: it follows the hit count
-    let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
-    let by_radio = on && cur == clone;
-    let other = on && cur != 0 && cur != clone;
-    let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own = own_alive(own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now), prev, now);
-    by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
+    (station_wants_audio(clone, current, on, paused), on, paused)
 }
 
+fn want_now() -> bool { radio_state().0 }
 impl Link {
     /// Publish metadata before artwork or accessibility lookups can stall this tick; enrich artists later.
     fn publish_song(&mut self, title: &str, artist: &str) {
@@ -281,31 +194,23 @@ impl Link {
     }
 
     fn tick(&mut self) -> windows::core::Result<()> {
-        let image = crate::image_base();
-        let r = if image != 0 { radio_object(image) } else { 0 };
-        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-        // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
-        let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
-        let by_radio = clone != 0 && cur == clone && on;
-        let plays = clone != 0 && game_plays_us(); // game_plays_us always runs once set up: it follows the hit count
-        let other = on && cur != 0 && cur != clone; // the player's radio on another station
-        let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-        let own_at = own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
-        OWN_AT_MS.store(own_at, Ordering::Relaxed);
-        TICK_AT_MS.store(now, Ordering::Relaxed);
-        let own = plays && own_alive(own_at, prev, now);
-        let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
-        let want = by_radio || by_game;
-        let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
-        // Lower Yandex Music only while a started capture can feed the game; errors/restarters restore desktop output.
-        let inj = crate::inject::installed() && crate::beat::available();
-        if want { self.left_at = None; } else if self.ours_playing && self.left_at.is_none() { self.left_at = Some(Instant::now()); }
-        // just left our station: Yandex Music plays on, lowered (only through the game; without the hook it would be heard)
-        let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
-        let grace = inj && !want && self.ours_playing && self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false);
+        let (want, on, paused) = radio_state();
+        let installed = crate::inject::installed();
+        crate::beat::set_requested(want && installed);
+        let mut skips = crate::pad::take();
+        skips.retain(|&(_, action)| {
+            let step = match action {
+                Action::VolumeUp => 5,
+                Action::VolumeDown => -5,
+                Action::Next | Action::Previous => return true,
+            };
+            if want { crate::inject::adjust_station_level(step); }
+            false
+        });
         self.last_want = want;
-        // item 3: Yandex Music through the game while our station plays (lowers / restores Yandex Music's own output)
-        self.vol.tick(want && inj, grace, self.last_playing);
+        if !want { crate::dance::MUSIC.store(false, Ordering::Relaxed); }
+        // Keep desktop output audible until the capture stream is ready. Off always stops feeding.
+        self.vol.tick(want && installed && crate::beat::available(), self.last_playing);
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
@@ -327,6 +232,11 @@ impl Link {
         if crate::inject::feeding() && self.last_stats.elapsed() >= Duration::from_secs(30) {
             self.last_stats = Instant::now();
             log(&format!("inject: {}", crate::inject::stats()));
+        }
+        if !want && !self.ours_playing && self.start_check.is_none() {
+            self.last_playing = false;
+            self.state(format!("ours=false radio_on={on} game_paused={paused} (idle)"));
+            return Ok(());
         }
         if self.mgr.is_none() {
             if Instant::now() < self.next_mgr_try { return Ok(()); }
@@ -362,21 +272,19 @@ impl Link {
             } else if s.TryPauseAsync()?.join()? {
                 self.start_check = None;
                 playing = false;
-                log("link: Yandex Music was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)");
+                log("link: Yandex Music was playing when the game started: paused (pause_on_start = false in yandex_radio.toml keeps it playing)");
             }
         }
         // controller skip (pad.rs): only while our station plays (Yandex Music playing for anything else is not ours to skip)
+        self.last_playing = playing;
         let mut sent = false;
         for (at, k) in skips {
-            let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
+            let what = if k == Action::Next { "next song" } else { "previous song" };
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
             if !want_now() { log("pad: skip ignored (the game is not playing the Yandex Music station)"); continue; }
             sent = true;
-            let op = match k {
-                crate::pad::Skip::Next => s.TrySkipNextAsync(),
-                crate::pad::Skip::Previous => s.TrySkipPreviousAsync(),
-            };
+            let op = if k == Action::Next { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() };
             // waited for 1 s at most (a Yandex Music that never answers must not hold up the volume, the station or an
             // unload); its errors stay here (the rest of the tick goes on)
             let res = op.and_then(|op| {
@@ -397,35 +305,26 @@ impl Link {
         // a skip waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
         // decided by the next tick from fresh reads
         if sent { return Ok(()); }
-        let props = s.TryGetMediaPropertiesAsync()?.join()?;
-        let title = props.Title()?.to_string();
-        let artist = props.Artist()?.to_string();
-        let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+        if want {
+            self.ours_playing = playing || s.TryPlayAsync()?.join()?;
+        } else if self.ours_playing && (!playing || s.TryPauseAsync()?.join()?) {
+            self.ours_playing = false;
+            playing = false;
+        }
         self.last_playing = playing;
-        crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
-        // the station takes Yandex Music: was it already playing? (pause_on_start = false hands it back so)
-        if want && !self.ours_playing { self.was_playing = playing; }
-        if want && playing { self.ours_playing = true; }
-        if want && !playing {
-            s.TryPlayAsync()?.join()?; self.ours_playing = true;
-        } else if !want && playing && self.ours_playing && !grace {
-            if self.was_playing && !self.pause_on_start {
-                self.ours_playing = false; // keeps playing; its volume comes back (PlayerVolume, 600 ms)
-                log("link: Yandex Music handed back playing (it was playing before the station took it)");
-            } else {
-                s.TryPauseAsync()?.join()?; self.ours_playing = false;
+        crate::dance::MUSIC.store(want && playing, Ordering::Relaxed);
+        if want {
+            let props = s.TryGetMediaPropertiesAsync()?.join()?;
+            let title = props.Title()?.to_string();
+            let artist = props.Artist()?.to_string();
+            let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+            if !title.is_empty() {
+                let key = crate::loud::key(&title, &artist, &album);
+                self.art.tick(&props, &key);
+                self.publish_song(&title, &artist);
             }
-        } else if !want && !playing && self.ours_playing && !grace {
-            self.ours_playing = false; // paused by the player after leaving: no longer ours (a later tune-in asks again)
         }
-        if !title.is_empty() {
-            let key = crate::loud::key(&title, &artist, &album);
-            self.art.tick(&props, &key);
-            self.publish_song(&title, &artist);
-        }
-        let via = if by_radio || !by_game { "" } else if own { " via=own" } else { " via=world" };
-        self.state(format!("ours={want} radio_on={on}{via}{} yandex={} {title}",
-            if grace { " (grace)" } else { "" }, status_name(status)));
+        self.state(format!("ours={want} radio_on={on} game_paused={paused} yandex={}", status_name(status)));
         Ok(())
     }
 }
@@ -548,8 +447,8 @@ pub fn split_features(title: &str) -> (String, Vec<String>) {
     (if t.is_empty() { title.to_string() } else { t }, feats)
 }
 
-/// `key = true` / `key = false` (any spacing and case, `#` comments) in vi_radio.toml; None = not set.
-fn toml_bool(toml: &str, key: &str) -> Option<bool> {
+/// `key = true` / `key = false` (any spacing and case, `#` comments) in yandex_radio.toml; None = not set.
+pub(crate) fn toml_bool(toml: &str, key: &str) -> Option<bool> {
     match toml_value(toml, key)?.as_str() { "true" => Some(true), "false" => Some(false), _ => None }
 }
 
@@ -608,67 +507,18 @@ mod tests {
         assert_eq!(f("Remix (with X) - feat. Y"), ("Remix".into(), v(&["X", "Y"])));
         assert_eq!(f("Weird ( unclosed feat. X"), ("Weird ( unclosed".into(), v(&["X"])));
     }
-    // one tick: (ms, player's radio on our station, on another station, game plays it) -> Yandex Music wanted (world_radios
-    // off), as tick() does it: the credit stored and the tick time kept
-    struct Ticks { at: u64, prev: u64 }
-    impl Ticks {
-        fn step(&mut self, ms: u64, by_radio: bool, other: bool, plays: bool) -> bool {
-            self.at = own_credit(by_radio, other, plays, self.at, self.prev, ms);
-            let own = own_alive(self.at, self.prev, ms);
-            self.prev = ms;
-            by_radio || game_counts(plays, own, false)
-        }
-    }
     #[test]
-    fn own_radio_plays_until_the_game_stops_it() {
-        let mut t = Ticks { at: 0, prev: 0 };
-        assert!(!t.step(1_000, false, false, true)); // never on our station: a shop, another car
-        assert!(t.step(10_000, true, false, true)); // in the car on our station
-        // out of the car: radio flag still 1 but another station current (log 95789), then 0; the car plays on
-        assert!(t.step(10_250, false, true, true));
-        for ms in (10_500..=70_000).step_by(250) { assert!(t.step(ms, false, false, true)); } // last play seen at 70_000
-        assert!(!t.step(70_250, false, false, false)); // the game stops it: Yandex Music only in GRACE
-        assert!(t.step(70_000 + OWN_GAP_MS, false, false, true)); // plays again within GRACE: still the same radio
-        assert!(!t.step(80_000, false, false, false));
-        // the game plays it again 38 s later (a mission, log 96157): not the player's radio
-        assert!(!t.step(118_000, false, false, true));
-        assert!(!t.step(118_250, false, false, true)); // and plays going on don't make it one
-        assert!(t.step(120_000, true, false, true)); // tuned to it again
-        assert!(!t.step(120_250, false, false, false));
-        assert!(!t.step(120_000 + OWN_GAP_MS + 1, false, false, true)); // just over the gap: not continued
+    fn capture_requires_an_active_selected_station_and_unpaused_game() {
+        let our_station = 1;
+        assert!(station_wants_audio(our_station, our_station, true, false));
+        assert!(!station_wants_audio(our_station, 2, true, false));
+        assert!(!station_wants_audio(our_station, 0, true, false));
+        assert!(!station_wants_audio(our_station, our_station, false, false));
+        assert!(!station_wants_audio(our_station, our_station, true, true));
+        assert!(!station_wants_audio(0, 0, true, false));
+        assert!(station_wants_audio(our_station, our_station, true, false));
     }
-    #[test]
-    fn wheel_passing_ours_does_not_keep_it() {
-        let mut t = Ticks { at: 0, prev: 0 };
-        assert!(t.step(1_000, true, false, true)); // on our station
-        // tuned to another station; the wheel passes ours, the game keeps playing it: at most OWN_GAP_MS more
-        for ms in (1_250..=1_000 + OWN_GAP_MS).step_by(250) { assert!(t.step(ms, false, true, true)); }
-        assert!(!t.step(1_000 + OWN_GAP_MS + 250, false, true, true));
-        assert!(!t.step(1_000 + OWN_GAP_MS + 500, false, false, true)); // and it is gone for good
-        // never on ours, on another station: the wheel passing ours (log 78596) plays nothing
-        let mut t = Ticks { at: 0, prev: 0 };
-        assert!(!t.step(1_000, false, true, true));
-    }
-    #[test]
-    fn a_held_up_tick_is_no_break() {
-        let mut t = Ticks { at: 0, prev: 0 };
-        assert!(t.step(1_000, true, false, true));
-        assert!(t.step(1_250, false, false, true)); // out of the car, the car plays on
-        assert!(t.step(9_250, false, false, true)); // the next tick 8 s later (Yandex Music held it up): still playing
-        assert!(t.step(9_500, false, false, true));
-        // but time looked at counts: played at 9_500, stopped, nothing for over GRACE, plays again: not continued
-        assert!(!t.step(9_750, false, false, false));
-        for ms in (10_000..=9_500 + OWN_GAP_MS).step_by(250) { assert!(!t.step(ms, false, false, false)); }
-        assert!(!t.step(9_500 + OWN_GAP_MS + 250, false, false, true));
-    }
-    #[test]
-    fn world_radios_count_any_play() {
-        assert!(game_counts(true, false, true));
-        assert!(!game_counts(false, true, true)); // nothing playing: nothing to count
-        assert!(game_counts(true, true, false));
-        assert!(!game_counts(true, false, false));
-        assert!(!own_alive(0, 0, 1)); // never set
-    }
+
     #[test]
     fn local_file_tags_joined_like_spotify() {
         let s = |artist: &str| song_text("Song", artist, None).1;

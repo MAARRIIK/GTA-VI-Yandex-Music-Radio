@@ -316,12 +316,13 @@ fn start_up() -> u32 { unsafe {
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     retry("patch_ui", 30, 2, || setup::patch_ui(r));
     if retry("set_name", 6, 10, || setup::set_name(player::STATION)).is_some() { game::set_changed(r); }
-    // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
-    if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
+    // Dancing is optional: it hooks extra game callbacks and analyzes the audio.
+    let config = std::fs::read_to_string(our_dir().join("yandex_radio.toml")).unwrap_or_default();
+    if link::toml_bool(&config, "dance").unwrap_or(false) {
+        if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
+    }
     // item 3: Yandex Music's audio through the game's wave players (inject.rs; the link lowers Yandex Music's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
-    // item 5: the dance follows the Yandex Music song's tempo (beat.rs captures Yandex Music's audio, and feeds inject's ring)
-    beat::start();
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // The slot swap follows in the loop at the end (icon::keep).
     retry("icon", 24, 5, || match icon::vi_icon_install(std::ptr::null()) {
@@ -343,7 +344,6 @@ fn start_up() -> u32 { unsafe {
     // step 5: the Yandex Music link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
     link::start();
-    // self-update from GitHub releases (installed copies only, see update.rs)
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {

@@ -2,10 +2,10 @@
 //! Square on a DualSense). Read straight from the controller, only while the game window is in front: through XInput
 //! (as larp reads it), or, for a DualSense, which is not an XInput device and which vodka reads over HID, from its HID
 //! reports (hidpad.rs). link.rs acts on a press only while the game plays our station. `controller_skip = false` in
-//! vi_radio.toml turns it off. The game sees the buttons too (with the wheel open X and B do nothing there).
+//! yandex_radio.toml turns it off. Keyboard chords also adjust the station volume.
 
 use crate::log;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LEFT, VK_RIGHT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
 pub(crate) const B: u16 = 0x2000;
 pub(crate) const X: u16 = 0x4000;
+const UP: u16 = 0x0001;
+const DOWN: u16 = 0x0002;
 /// A press waits this long for link.rs (a busy tick can take a moment); older ones are dropped, never acted on late.
 const FRESH: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
@@ -27,11 +29,11 @@ const POLL: Duration = Duration::from_millis(10);
 const SCAN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Skip { Next, Previous }
+pub enum Action { Next, Previous, VolumeUp, VolumeDown }
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-static PRESSES: Mutex<Vec<(Instant, Skip)>> = Mutex::new(Vec::new());
+static PRESSES: Mutex<Vec<(Instant, Action)>> = Mutex::new(Vec::new());
 
 /// XINPUT_STATE
 #[repr(C)]
@@ -39,10 +41,10 @@ static PRESSES: Mutex<Vec<(Instant, Skip)>> = Mutex::new(Vec::new());
 struct State { packet: u32, buttons: u16, lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16 }
 type GetState = unsafe extern "system" fn(u32, *mut State) -> u32;
 
-fn presses() -> std::sync::MutexGuard<'static, Vec<(Instant, Skip)>> { PRESSES.lock().unwrap_or_else(|p| p.into_inner()) }
+fn presses() -> std::sync::MutexGuard<'static, Vec<(Instant, Action)>> { PRESSES.lock().unwrap_or_else(|p| p.into_inner()) }
 
 /// The presses waiting for link.rs, oldest first, with when each was made; each is handed out once.
-pub fn take() -> Vec<(Instant, Skip)> {
+pub fn take() -> Vec<(Instant, Action)> {
     presses().drain(..).filter(|(t, _)| fresh(*t)).collect()
 }
 
@@ -52,13 +54,15 @@ pub fn fresh(t: Instant) -> bool { t.elapsed() < FRESH }
 /// A press is waiting (link.rs then ticks at once).
 pub fn pending() -> bool { presses().iter().any(|(t, _)| fresh(*t)) }
 
-pub fn start(controller: bool, keyboard: bool) {
-    if !controller && !keyboard { return; }
+pub fn start(controller: bool, keyboard_skip: bool, keyboard_volume: bool) {
+    if !controller && !keyboard_skip && !keyboard_volume { return; }
     let mut t = match THREAD.lock() { Ok(t) => t, Err(_) => return };
     // an unload has begun (vi_link_stop): nothing new starts (checked under the lock stop() takes)
     if t.is_some() || crate::QUIT.load(Ordering::SeqCst) { return; }
     STOP.store(false, Ordering::SeqCst);
-    match std::thread::Builder::new().name("vi_radio pad".into()).spawn(move || run(controller, keyboard)) {
+    match std::thread::Builder::new().name("vi_radio pad".into())
+        .spawn(move || run(controller, keyboard_skip, keyboard_volume))
+    {
         Ok(h) => { *t = Some(h); }
         Err(e) => log(&format!("pad: thread spawn failed: {e}")),
     }
@@ -107,16 +111,19 @@ fn game_in_front() -> bool {
 }
 
 /// The skips a controller's new reading asks for: X / B pressed since the last one (`last`), with d-pad left held.
-fn skips(last: u16, now: u16) -> impl Iterator<Item = Skip> {
+fn actions(last: u16, now: u16, keyboard: bool) -> impl Iterator<Item = Action> {
     let down = now & !last;
     let held = now & DPAD_LEFT != 0;
-    [(B, Skip::Next), (X, Skip::Previous)].into_iter().filter(move |&(bit, _)| held && down & bit != 0).map(|(_, s)| s)
+    [(B, Action::Next), (X, Action::Previous), (UP, Action::VolumeUp), (DOWN, Action::VolumeDown)]
+        .into_iter()
+        .filter(move |&(bit, _)| held && down & bit != 0 && (keyboard || bit == B || bit == X))
+        .map(|(_, action)| action)
 }
 
 /// Queues the skips a new reading asks for (only while the game window is in front).
-fn note(last: u16, now: u16, front: bool) {
+fn note(last: u16, now: u16, front: bool, keyboard: bool) {
     if !front { return; }
-    let new: Vec<Skip> = skips(last, now).collect();
+    let new: Vec<_> = actions(last, now, keyboard).collect();
     if new.is_empty() { return; }
     let mut p = presses();
     p.retain(|(t, _)| t.elapsed() < FRESH); // none taken (the link thread gone): no pile-up
@@ -128,9 +135,11 @@ fn keyboard_state() -> u16 {
     u16::from(down(VK_CONTROL)) * DPAD_LEFT
         | u16::from(down(VK_RIGHT)) * B
         | u16::from(down(VK_LEFT)) * X
+        | u16::from(down(VK_UP)) * UP
+        | u16::from(down(VK_DOWN)) * DOWN
 }
 
-fn run(controller: bool, keyboard: bool) {
+fn run(controller: bool, keyboard_skip: bool, keyboard_volume: bool) {
     let xi = controller.then(xinput).flatten();
     match xi { Some(_) => log("pad: hold d-pad left (radio wheel) and press B = next song, X = previous"),
                None => log("pad: XInput not found (a DualSense is still read over HID)") }
@@ -144,14 +153,18 @@ fn run(controller: bool, keyboard: bool) {
     let mut hid_err = String::new();
     let mut next_scan = Instant::now();
     let mut previous_keys = 0;
-    if keyboard { log("pad: Ctrl+Right = next track, Ctrl+Left = previous track"); }
+    if keyboard_skip { log("pad: Ctrl+Right / Left = next / previous track"); }
+    if keyboard_volume { log("pad: Ctrl+Up / Down = station volume"); }
+    let keyboard_mask = DPAD_LEFT
+        | if keyboard_skip { B | X } else { 0 }
+        | if keyboard_volume { UP | DOWN } else { 0 };
     while !STOP.load(Ordering::SeqCst) {
         let scan = Instant::now() >= next_scan;
         if scan { next_scan = Instant::now() + SCAN; }
         let front = game_in_front();
-        if keyboard {
-            let keys = keyboard_state();
-            note(previous_keys, keys, front);
+        if keyboard_skip || keyboard_volume {
+            let keys = keyboard_state() & keyboard_mask;
+            note(previous_keys, keys, front, true);
             previous_keys = keys;
         }
         if !controller {
@@ -172,7 +185,7 @@ fn run(controller: bool, keyboard: bool) {
                     last[i] = now;
                     continue;
                 }
-                note(last[i], now, front);
+                note(last[i], now, front, false);
                 last[i] = now;
             }
         }
@@ -189,7 +202,7 @@ fn run(controller: bool, keyboard: bool) {
             if let Some(h) = hid.as_mut() {
                 match h.poll() {
                     Ok(Some(now)) => {
-                        if let Some(prev) = hid_last { note(prev, now, front); }
+                        if let Some(prev) = hid_last { note(prev, now, front, false); }
                         hid_last = Some(now);
                     }
                     Ok(None) => {}
@@ -209,13 +222,22 @@ mod tests {
 
     #[test]
     fn x_and_b_skip_only_with_dpad_left_held() {
-        let v = |last, now| skips(last, now).collect::<Vec<_>>();
+        let v = |last, now| actions(last, now, false).collect::<Vec<_>>();
         assert_eq!(v(0, X), vec![]);                                   // X alone: the game's
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X), vec![Skip::Previous]);
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | B), vec![Skip::Next]);
-        assert_eq!(v(0, DPAD_LEFT | X), vec![Skip::Previous]);             // both in the same poll
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X), vec![Action::Previous]);
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | B), vec![Action::Next]);
+        assert_eq!(v(0, DPAD_LEFT | X), vec![Action::Previous]);             // both in the same poll
         assert_eq!(v(DPAD_LEFT | X, DPAD_LEFT | X), vec![]);           // held: once, not every poll
         assert_eq!(v(X, DPAD_LEFT | X), vec![]);                       // X first, then the wheel: not a new press
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X | B), vec![Skip::Next, Skip::Previous]);
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X | B), vec![Action::Next, Action::Previous]);
+    }
+
+    #[test]
+    fn volume_chords_only_use_keyboard_and_do_not_repeat_while_held() {
+        assert_eq!(actions(0, DPAD_LEFT | UP, true).collect::<Vec<_>>(), vec![Action::VolumeUp]);
+        assert_eq!(actions(DPAD_LEFT, DPAD_LEFT | DOWN, true).collect::<Vec<_>>(), vec![Action::VolumeDown]);
+        assert_eq!(actions(DPAD_LEFT | UP, DPAD_LEFT | UP, true).count(), 0);
+        assert_eq!(actions(0, UP, true).count(), 0);
+        assert_eq!(actions(0, DPAD_LEFT | UP, false).count(), 0);
     }
 }

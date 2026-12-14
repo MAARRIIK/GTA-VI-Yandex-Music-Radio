@@ -41,7 +41,7 @@ const PRIOR_OCT: f64 = 1.0;      // prior width in octaves
 pub static BPM: AtomicU32 = AtomicU32::new(0);
 pub static BEAT_AT: AtomicU64 = AtomicU64::new(0);
 pub static UPDATED: AtomicU64 = AtomicU64::new(0);
-static STOP: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(true);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// The capture stopped for good after bugs of ours (run): nothing feeds the game any more, so link.rs must not lower
 /// Yandex Music (it would be heard nowhere); it is heard from the desktop instead.
@@ -55,7 +55,9 @@ static UNLOAD_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// Panics in the capture (lib.rs log_panics) restarted with a fresh tracker before it stops for good.
 const RESTARTS: u32 = 3;
 
-pub fn available() -> bool { CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst) }
+pub fn available() -> bool {
+    !STOP.load(Ordering::SeqCst) && CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst)
+}
 
 struct CaptureReady<'a>(&'a AtomicBool);
 impl<'a> CaptureReady<'a> {
@@ -97,15 +99,27 @@ pub fn current() -> Option<(f32, f64)> {
     Some((b, f64::from_bits(BEAT_AT.load(Ordering::Relaxed))))
 }
 
-pub fn start() {
+pub fn set_requested(requested: bool) {
     let mut t = match THREAD.lock() { Ok(t) => t, Err(_) => return };
-    if t.is_some() { return; }
+    if !requested || crate::QUIT.load(Ordering::SeqCst) {
+        STOP.store(true, Ordering::SeqCst);
+        return;
+    }
+    if let Some(worker) = t.as_ref() {
+        if !worker.is_finished() || !STOP.load(Ordering::SeqCst) { return; }
+        let _ = t.take().unwrap().join();
+    }
     STOP.store(false, Ordering::SeqCst);
     DEAD.store(false, Ordering::SeqCst);
     CAPTURE_READY.store(false, Ordering::SeqCst);
+    BPM.store(0, Ordering::Relaxed);
+    UPDATED.store(0, Ordering::Relaxed);
     match std::thread::Builder::new().name("vi_radio beat".into()).spawn(run) {
         Ok(h) => { *t = Some(h); log("beat: thread started"); }
-        Err(e) => log(&format!("beat: thread spawn failed: {e}")),
+        Err(e) => {
+            STOP.store(true, Ordering::SeqCst);
+            log(&format!("beat: thread spawn failed: {e}"));
+        }
     }
 }
 
@@ -140,7 +154,7 @@ fn nap(ms: u64) -> bool {
 fn run() {
     let _dead = DeadOnPanic;
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-    let mut dsp = Dsp::new();
+    let mut dsp = crate::dance::enabled().then(Dsp::new);
     let mut last_err = String::new();
     let mut announced = 0u32;
     let mut restarts = 0u32;
@@ -167,7 +181,7 @@ fn run() {
                     break;
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
-                dsp = Dsp::new();
+                if dsp.is_some() { dsp = Some(Dsp::new()); }
                 if !nap(1000) { break; }
             }
         }
@@ -237,7 +251,7 @@ impl IAgileObject_Impl for Done_Impl {}
 struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: *const u8 }
 
 /// Capture until Yandex Music exits, an error happens or stop() is called.
-unsafe fn capture(pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture(pid: u32, dsp: &mut Option<Dsp>) -> Result<(), String> {
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
     if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
@@ -251,7 +265,7 @@ impl Drop for Handles {
     fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Option<Dsp>) -> Result<(), String> {
     if ev == 0 { return Err("CreateEvent failed".into()); }
     let activation = Activation::new()?;
     let done = activation.event;
@@ -271,12 +285,13 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     while WaitForSingleObject(done as _, 200) != WAIT_OBJECT_0 {
         if t0.elapsed() > Duration::from_secs(30) { return Err("audio activation did not complete in 30 s".into()); }
     }
+    wait.completed = true;
+    if STOP.load(Ordering::SeqCst) { return Ok(()); }
     let mut hr = HRESULT(0);
     let mut unk: Option<IUnknown> = None;
     op.GetActivateResult(&mut hr, &mut unk).map_err(|e| format!("GetActivateResult: {e}"))?;
     hr.ok().map_err(|e| format!("process loopback activation: {e}"))?;
     let client: IAudioClient = unk.ok_or("no audio client")?.cast().map_err(|e| format!("IAudioClient: {e}"))?;
-    wait.completed = true;
     // 32-bit float: while Yandex Music is lowered to -80 dB for item 3 (inject.rs) the signal is 10000x smaller, which 16 bits
     // would not hold; float keeps it exact
     let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
@@ -285,7 +300,9 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
         2_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
+    if STOP.load(Ordering::SeqCst) { return Ok(()); }
     client.Start().map_err(|e| format!("Start: {e}"))?;
+    log("beat: audio capture started");
     let _ready = CaptureReady::new(&CAPTURE_READY); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
@@ -294,7 +311,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Yandex Music exited"); break; }
         WaitForSingleObject(ev as _, 100);
-        loop {
+        while !STOP.load(Ordering::SeqCst) {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
             if n == 0 { break; }
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
@@ -304,24 +321,29 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             let now = now_s();
             let around_line; // logged after the buffer is released (the log writes a file)
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                mono.resize(frames as usize, 0.0);
+                if dsp.is_some() { mono.resize(frames as usize, 0.0); }
                 around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(None, frames as usize, now);
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                 clean_samples(s, &mut stereo);
-                mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
+                if dsp.is_some() {
+                    mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
+                }
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);
             }
             let _ = cap.ReleaseBuffer(frames);
             if let Some(l) = around_line { log(&l); }
-            dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
+            if let Some(tracker) = dsp {
+                tracker.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
+            }
         }
         if res.is_err() { break; }
     }
     drop(_ready); // restore desktop output even if the client's Stop call takes time
     let _ = client.Stop();
+    log("beat: audio capture stopped");
     res
 }
 
