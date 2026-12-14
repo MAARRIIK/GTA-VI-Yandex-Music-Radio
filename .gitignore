@@ -5,6 +5,9 @@
 !/.gitattributes
 !/README.md
 !/LICENSE
+!/dist/
+/dist/*
+!/dist/VI-Radio-Yandex-Music-*.zip
 !/logo.png
 !/assets/
 !/docs/

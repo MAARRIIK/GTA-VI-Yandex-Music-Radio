@@ -1,6 +1,6 @@
 [package]
 name = "yandex_radio"
-version = "0.3.2"
+version = "0.1.0"
 edition = "2021"
 description = "Yandex Music as an in-game GTA VI radio station"
 license = "MIT"

@@ -258,7 +258,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
-    log(&format!("vi_radio loaded from {}", our_dir().display()));
+    log(&format!("vi_radio loaded from {} (Yandex Music v{})", our_dir().display(), env!("CARGO_PKG_VERSION")));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
