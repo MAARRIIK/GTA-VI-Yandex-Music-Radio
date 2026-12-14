@@ -291,10 +291,14 @@ pub fn load_station_level() {
     STATION_LEVEL.store(level, Ordering::Relaxed);
 }
 
-pub fn adjust_station_level(step: i32) {
-    let current = STATION_LEVEL.load(Ordering::Relaxed);
+pub fn station_level() -> u32 {
+    STATION_LEVEL.load(Ordering::Relaxed)
+}
+
+pub fn adjust_station_level(step: i32) -> bool {
+    let current = station_level();
     let level = (current as i32 + step).clamp(0, 100) as u32;
-    if current == level { return; }
+    if current == level { return false; }
     STATION_LEVEL.store(level, Ordering::Relaxed);
     log(&format!("inject: Yandex Music station volume {level}%"));
     let path = station_level_path();
@@ -302,6 +306,7 @@ pub fn adjust_station_level(step: i32) {
     if let Err(e) = std::fs::write(&temp, format!("{level}\n")).and_then(|_| std::fs::rename(&temp, &path)) {
         log(&format!("inject: could not save station volume: {e}"));
     }
+    true
 }
 
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).

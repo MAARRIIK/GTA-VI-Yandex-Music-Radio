@@ -13,6 +13,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows_future::IAsyncOperation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -20,6 +21,12 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// pause_on_start: only a Yandex Music seen playing this soon after the link starts (the world just loaded) is paused.
 const START_CHECK: Duration = Duration::from_secs(15);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+pub fn wake() {
+    if let Ok(thread) = THREAD.lock() {
+        if let Some(thread) = thread.as_ref() { thread.thread().unpark(); }
+    }
+}
 
 pub fn start() {
     let mut t = match THREAD.lock() { Ok(t) => t, Err(_) => return };
@@ -93,6 +100,7 @@ struct Link {
     start_check: Option<Instant>,   // pause_on_start: the one look at Yandex Music at game start is still due (until then)
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     art: crate::art::Art,           // the album cover as the wheel icon (yandex_radio.toml album_art, default off)
+    pending_skips: Vec<(Instant, &'static str, IAsyncOperation<bool>)>,
 }
 
 fn run() {
@@ -108,7 +116,8 @@ fn run() {
                        last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
                        loud,
-                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)) };
+                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)),
+                       pending_skips: Vec::new() };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Yandex Music playing outside the game is left alone"); }
@@ -117,6 +126,7 @@ fn run() {
         toml_bool(&toml, "keyboard_skip").unwrap_or(true),
         toml_bool(&toml, "keyboard_volume").unwrap_or(true),
     );
+    l.refresh_wheel();
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
@@ -126,9 +136,9 @@ fn run() {
         // Check for a station or pause change between slower media-session polls.
         for _ in 0..5 {
             if STOP.load(Ordering::SeqCst) { break; }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::park_timeout(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
-            if l.radio_state().0 != l.last_want || l.art.due() || crate::pad::pending() { break; }
+            if l.radio_state().0 != l.last_want || l.art.due() || crate::pad::pending() || !l.pending_skips.is_empty() { break; }
         }
     }
     crate::beat::set_requested(false);
@@ -174,12 +184,31 @@ struct CarRadio {
     last_audio: Option<Instant>,
     last_hits: u64,
     was_in_car: bool,
+    last_world_audio: Option<Instant>,
+    world_playing: bool,
 }
 
 impl CarRadio {
     fn wants_audio(&mut self, radio: RadioSample, hits: u64, now: Instant) -> bool {
         let fresh_audio = hits != self.last_hits;
         self.last_hits = hits;
+        let car_wants_audio = self.car_wants_audio(&radio, fresh_audio, now);
+        if car_wants_audio || radio.in_car || radio.paused || radio.other {
+            self.last_world_audio = None;
+            self.world_playing = false;
+            return car_wants_audio;
+        }
+
+        // Headphones and standalone radios can play the station without updating
+        // the vehicle radio fields. Require successive mixer activity so the
+        // last block from a receiver that just switched off doesn't start capture.
+        let recently_playing = self.last_world_audio.is_some_and(|at| now.duration_since(at) < AUDIBLE_GAP);
+        self.world_playing = recently_playing && (self.world_playing || fresh_audio);
+        if fresh_audio { self.last_world_audio = Some(now); }
+        self.world_playing
+    }
+
+    fn car_wants_audio(&mut self, radio: &RadioSample, fresh_audio: bool, now: Instant) -> bool {
         if radio.paused {
             // While the game is frozen the audio callbacks go quiet. Preserve the
             // car association so it can resume as soon as the mixer wakes up.
@@ -245,10 +274,17 @@ impl Link {
     fn publish_song(&mut self, title: &str, artist: &str) {
         let song = (title.to_owned(), artist.to_owned());
         if song != self.last_song {
-            unsafe { songs::set_song(&song.0, &song.1); }
             log(&format!("link: song text -> {} / {}", song.0, song.1));
             self.last_song = song;
+            self.refresh_wheel();
         }
+    }
+
+    fn refresh_wheel(&self) {
+        let (title, artist) = &self.last_song;
+        let track = if artist.is_empty() { title.clone() } else { format!("{title} — {artist}") };
+        let volume = format!("{}%  ·  Ctrl+↓ тише  ·  Ctrl+↑ громче", crate::inject::station_level());
+        unsafe { songs::set_song(&track, &volume); }
     }
 
     fn pause_player(&mut self) -> windows::core::Result<()> {
@@ -271,19 +307,36 @@ impl Link {
     }
 
     fn tick(&mut self) -> windows::core::Result<()> {
+        self.pending_skips.retain(|(sent, what, op)| {
+            match op.Status() {
+                Ok(status) if status.0 == 0 && sent.elapsed() < Duration::from_secs(2) => return true,
+                Ok(status) if status.0 == 0 => {
+                    log(&format!("link: {what}: no answer from Yandex Music within 2 s"));
+                }
+                Ok(_) => match op.GetResults() {
+                    Ok(true) => log(&format!("link: {what} accepted after {} ms", sent.elapsed().as_millis())),
+                    Ok(false) => log(&format!("link: {what}: Yandex Music refused")),
+                    Err(e) => log(&format!("link: {what} failed: {e}")),
+                },
+                Err(e) => log(&format!("link: {what} failed: {e}")),
+            }
+            false
+        });
         let (want, on, paused) = self.radio_state();
         let installed = crate::inject::installed();
         crate::beat::set_requested(want && installed);
         let mut skips = crate::pad::take();
+        let mut volume_changed = false;
         skips.retain(|&(_, action)| {
             let step = match action {
                 Action::VolumeUp => 5,
                 Action::VolumeDown => -5,
                 Action::Next | Action::Previous => return true,
             };
-            if want { crate::inject::adjust_station_level(step); }
+            if want { volume_changed |= crate::inject::adjust_station_level(step); }
             false
         });
+        if volume_changed { self.refresh_wheel(); }
         self.last_want = want;
         if !want { crate::dance::MUSIC.store(false, Ordering::Relaxed); }
         // Keep desktop output audible until the capture stream is ready. Off always stops feeding.
@@ -360,27 +413,18 @@ impl Link {
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
             if !self.radio_state().0 { log("pad: skip ignored (the game is not playing the Yandex Music station)"); continue; }
-            sent = true;
+            let issued = Instant::now();
             let op = if k == Action::Next { s.TrySkipNextAsync() } else { s.TrySkipPreviousAsync() };
-            // waited for 1 s at most (a Yandex Music that never answers must not hold up the volume, the station or an
-            // unload); its errors stay here (the rest of the tick goes on)
-            let res = op.and_then(|op| {
-                let t0 = Instant::now();
-                while op.Status()?.0 == 0 /* Started */ {
-                    if t0.elapsed() > Duration::from_secs(1) { return Ok(None); }
-                    std::thread::sleep(Duration::from_millis(20));
+            match op {
+                Ok(op) => {
+                    sent = true;
+                    log(&format!("link: sent {what} {} ms after key press", issued.duration_since(at).as_millis()));
+                    self.pending_skips.push((issued, what, op));
                 }
-                op.GetResults().map(Some)
-            });
-            match res {
-                Ok(Some(true)) => log(&format!("link: {what}")),
-                Ok(Some(false)) => log(&format!("link: {what}: Yandex Music refused")),
-                Ok(None) => log(&format!("link: {what}: no answer from Yandex Music within 1 s")),
                 Err(e) => log(&format!("link: {what} failed: {e}")),
             }
         }
-        // a skip waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
-        // decided by the next tick from fresh reads
+        // Check fresh playback state on the next tick after sending a skip.
         if sent { return Ok(()); }
         if want {
             self.ours_playing = playing || s.TryPlayAsync()?.join()?;
@@ -397,8 +441,8 @@ impl Link {
             let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
             if !title.is_empty() {
                 let key = crate::loud::key(&title, &artist, &album);
-                self.art.tick(&props, &key);
                 self.publish_song(&title, &artist);
+                self.art.tick(&props, &key);
             }
         }
         self.state(format!("ours={want} radio_on={on} game_paused={paused} yandex={}", status_name(status)));
@@ -639,6 +683,21 @@ mod tests {
         assert!(!car.wants_audio(menu(), 2, t + Duration::from_millis(200)));
         assert!(!car.wants_audio(menu(), 2, t + Duration::from_secs(12)));
         assert!(car.wants_audio(RadioSample::default(), 3, t + Duration::from_millis(12_100)));
+    }
+
+    #[test]
+    fn a_receiver_on_foot_can_start_capture_without_a_previous_car() {
+        let t = Instant::now();
+        let mut radio = CarRadio::default();
+        let on_foot = RadioSample::default;
+        assert!(!radio.wants_audio(on_foot(), 1, t));
+        assert!(radio.wants_audio(on_foot(), 2, t + Duration::from_millis(50)));
+        assert!(radio.wants_audio(on_foot(), 2, t + Duration::from_millis(100)));
+        assert!(!radio.wants_audio(on_foot(), 2, t + Duration::from_millis(650)));
+        assert!(!radio.wants_audio(on_foot(), 3, t + Duration::from_millis(700)));
+        assert!(radio.wants_audio(on_foot(), 4, t + Duration::from_millis(750)));
+        assert!(!radio.wants_audio(RadioSample { paused: true, ..on_foot() }, 5, t + Duration::from_millis(800)));
+        assert!(!radio.wants_audio(on_foot(), 5, t + Duration::from_millis(850)));
     }
 
     #[test]

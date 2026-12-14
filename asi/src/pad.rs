@@ -25,6 +25,8 @@ const DOWN: u16 = 0x0002;
 /// A press waits this long for link.rs (a busy tick can take a moment); older ones are dropped, never acted on late.
 const FRESH: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
+const VOLUME_HOLD: Duration = Duration::from_millis(300);
+const VOLUME_REPEAT: Duration = Duration::from_millis(100);
 /// An empty controller slot is slow to ask (XInput); empty ones are looked at this often.
 const SCAN: Duration = Duration::from_secs(2);
 
@@ -125,9 +127,12 @@ fn note(last: u16, now: u16, front: bool, keyboard: bool) {
     if !front { return; }
     let new: Vec<_> = actions(last, now, keyboard).collect();
     if new.is_empty() { return; }
-    let mut p = presses();
-    p.retain(|(t, _)| t.elapsed() < FRESH); // none taken (the link thread gone): no pile-up
-    p.extend(new.into_iter().map(|s| (Instant::now(), s)));
+    {
+        let mut p = presses();
+        p.retain(|(t, _)| t.elapsed() < FRESH); // none taken (the link thread gone): no pile-up
+        p.extend(new.into_iter().map(|s| (Instant::now(), s)));
+    }
+    crate::link::wake();
 }
 
 fn keyboard_state() -> u16 {
@@ -153,6 +158,7 @@ fn run(controller: bool, keyboard_skip: bool, keyboard_volume: bool) {
     let mut hid_err = String::new();
     let mut next_scan = Instant::now();
     let mut previous_keys = 0;
+    let mut next_volume_repeat = None;
     if keyboard_skip { log("pad: Ctrl+Right / Left = next / previous track"); }
     if keyboard_volume { log("pad: Ctrl+Up / Down = station volume"); }
     let keyboard_mask = DPAD_LEFT
@@ -164,7 +170,21 @@ fn run(controller: bool, keyboard_skip: bool, keyboard_volume: bool) {
         let front = game_in_front();
         if keyboard_skip || keyboard_volume {
             let keys = keyboard_state() & keyboard_mask;
-            note(previous_keys, keys, front, true);
+            let volume = keys & (UP | DOWN);
+            let now = Instant::now();
+            let mut last = previous_keys;
+            if front && keys & DPAD_LEFT != 0 && (volume == UP || volume == DOWN) {
+                if previous_keys & DPAD_LEFT == 0 || previous_keys & (UP | DOWN) != volume {
+                    last &= !volume;
+                    next_volume_repeat = Some(now + VOLUME_HOLD);
+                } else if next_volume_repeat.is_some_and(|at| now >= at) {
+                    last &= !volume;
+                    next_volume_repeat = Some(now + VOLUME_REPEAT);
+                }
+            } else {
+                next_volume_repeat = None;
+            }
+            note(last, keys, front, true);
             previous_keys = keys;
         }
         if !controller {

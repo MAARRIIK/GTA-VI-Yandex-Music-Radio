@@ -31,6 +31,7 @@ windows = { version = "0.62", features = ["Media_Control", "Foundation_Collectio
   # audio device names (diag.rs)
   "Win32_UI_Shell_PropertiesSystem"] }
 windows-core = "0.62"
+windows-future = "0.3"
 sha2 = "0.10"
 
 [profile.release]

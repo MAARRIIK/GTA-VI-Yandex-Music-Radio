@@ -310,5 +310,6 @@ dependencies = [
  "sha2",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-sys",
 ]
