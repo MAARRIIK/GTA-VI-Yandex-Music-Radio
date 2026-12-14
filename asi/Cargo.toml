@@ -1,0 +1,39 @@
+[package]
+name = "yandex_radio"
+version = "0.3.2"
+edition = "2021"
+description = "Yandex Music as an in-game GTA VI radio station"
+license = "MIT"
+repository = "https://github.com/MAARRIIK/GTA-VI-Yandex-Music-Radio"
+
+[features]
+# research exports for tools/inject.py `call` (memory dumps, text/native logs, watchpoints, the mixer recorder)
+dev = []
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Memory",
+  "Win32_System_ProcessStatus", "Win32_System_SystemServices", "Win32_System_Diagnostics_Debug", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel",
+  "Win32_System_Performance", "Win32_UI_WindowsAndMessaging",
+  # the DualSense read over HID (hidpad.rs)
+  "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_Storage_FileSystem", "Win32_System_IO",
+  # Windows' call ducking setting, for issue #11's diagnostics (diag.rs)
+  "Win32_System_Registry",
+] }
+# WinRT media session API (the Spotify link, link.rs); 0.62 is the cached version
+# + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core
+windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Media_Audio",
+  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
+  "Win32_Networking_WinHttp", "Win32_Media_MediaFoundation", "Graphics_Imaging", "Storage_Streams",
+  # audio device names (diag.rs)
+  "Win32_UI_Shell_PropertiesSystem"] }
+windows-core = "0.62"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 2
+debug = 1
+panic = "unwind" # a panic ends only its own thread, not the game (lib.rs log_panics)

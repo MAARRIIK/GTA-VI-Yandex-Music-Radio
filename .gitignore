@@ -1,0 +1,24 @@
+# Allow-list: everything here is local (dev notes, research scripts and their logs, reference code, builds,
+# recordings) unless listed below.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
+!/logo.png
+!/assets/
+!/docs/
+/docs/*
+!/docs/images/
+!/.github/
+
+!/asi/
+/asi/*
+!/asi/Cargo.toml
+!/asi/Cargo.lock
+!/asi/rust-toolchain.toml
+!/asi/src/
+
+!/tools/
+/tools/*
+!/tools/make_icon.py

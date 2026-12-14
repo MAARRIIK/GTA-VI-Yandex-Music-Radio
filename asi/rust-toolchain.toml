@@ -1,0 +1,4 @@
+# The compiler every release is built and tested with (the release workflow installs the same one). A different
+# rustc lays the stack out differently, and code that hands buffers to the game can then behave differently (v0.3.0).
+[toolchain]
+channel = "1.100.1"
